@@ -46,11 +46,10 @@ jobs:
                   guard let lang = (from == "auto" ? detected : from), lang != "und", lang != to else {
                       throw Issue("Set a different source language in Glance.")
                   }
-                  let session = TranslationSession(installedSource: Locale.Language(identifier: lang),
-                      target: Locale.Language(identifier: to), preferredStrategy: engine == .fast ? .lowLatency : .highFidelity)
+                  let session = installedSession(from: lang, to: to, engine: engine)
                   let pair = "\(name(lang)) → \(name(to))"
                   guard await session.isReady else {
-                      throw Issue("Apple’s background session is unavailable for \(pair). In Glance, select the same engine and language pair and try a saved screenshot. If that works, use Translate Screenshot in Glance as the shortcut action.")
+                      throw Issue("Apple’s background session is unavailable for \(pair). Download both languages in Settings → Apps → Translate → Languages, or use Translate Screenshot in Glance.")
                   }
                   var translated = [Int:String]()
                   var lastError: NSError?
@@ -77,29 +76,30 @@ jobs:
                   format.opaque = true
                   let ratio = min(image.scale, 2800 / max(image.size.width, image.size.height))
                   let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+                  let attempted = lines.filter { $0.text.contains(where: { $0.isLetter }) }.count
                   let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
                       image.draw(in: CGRect(origin: .zero, size: size))
                       for (i,line) in lines.enumerated() {
                           guard let translation = translated[i] else { continue }
-                          let r = VNImageRectForNormalizedRect(line.rect, Int(size.width), Int(size.height))
-                          let box = CGRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height)
-                          let pad = min(4, box.height * 0.08)
-                          UIColor.white.setFill()
-                          UIBezierPath(roundedRect: box.insetBy(dx: -pad, dy: -pad), cornerRadius: pad).fill()
-                          let label = UILabel(frame: CGRect(origin: .zero, size: box.size))
+                          let layout = OverlayLayout(line: line.rect, size: size, text: translation)
+                          let box = layout.frame
+                          UIColor.black.withAlphaComponent(0.9).setFill()
+                          UIBezierPath(roundedRect: box, cornerRadius: layout.font.pointSize * 0.25).fill()
+                          let label = UILabel(frame: CGRect(origin: .zero, size: box.insetBy(dx: 4, dy: 2).size))
                           label.text = translation
-                          label.font = .systemFont(ofSize: box.height * 0.83, weight: .medium)
-                          label.adjustsFontSizeToFitWidth = true
-                          label.minimumScaleFactor = 0.15
+                          label.font = layout.font
+                          label.numberOfLines = 3
+                          label.lineBreakMode = .byTruncatingTail
                           label.textAlignment = .center
-                          label.textColor = .black
+                          label.textColor = .white
                           context.cgContext.saveGState()
-                          context.cgContext.translateBy(x: box.minX, y: box.minY)
+                          context.cgContext.translateBy(x: box.minX + 4, y: box.minY + 2)
                           label.drawText(in: label.bounds)
                           context.cgContext.restoreGState()
                       }
                   }
-                  return .result(value: IntentFile(data: png, filename: "Glance.png", type: .png))
+                  let filename = translated.count < attempted ? "Glance - Partial Translation.png" : "Glance.png"
+                  return .result(value: IntentFile(data: png, filename: filename, type: .png))
               }
           }
 
@@ -161,7 +161,62 @@ jobs:
               init(_ value: String) { message = value }
               var errorDescription: String? { message }
           }
-          enum Engine: String, CaseIterable {
+          enum ScreenArea: String, CaseIterable {
+              case full = "Whole screen", top = "Top half", bottom = "Bottom half"
+              case left = "Left half", right = "Right half", center = "Center"
+
+              var bounds: CGRect {
+                  switch self {
+                  case .full: CGRect(x: 0, y: 0, width: 1, height: 1)
+                  case .top: CGRect(x: 0, y: 0.5, width: 1, height: 0.5)
+                  case .bottom: CGRect(x: 0, y: 0, width: 1, height: 0.5)
+                  case .left: CGRect(x: 0, y: 0, width: 0.5, height: 1)
+                  case .right: CGRect(x: 0.5, y: 0, width: 0.5, height: 1)
+                  case .center: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+                  }
+              }
+
+              static var current: Self {
+                  let prefs = UserDefaults.standard
+                  guard prefs.bool(forKey: "gameMode") else { return .full }
+                  return Self(rawValue: prefs.string(forKey: "screenArea") ?? "") ?? .full
+              }
+          }
+
+          struct LanguagePreset: Codable, Identifiable {
+              let id: UUID
+              let from: String
+              let to: String
+              let engine: Engine
+              var title: String { "\(name(from)) → \(name(to)) · \(engine.rawValue)" }
+          }
+
+          func installedSession(from: String, to: String, engine: Engine) -> TranslationSession {
+              TranslationSession(installedSource: Locale.Language(identifier: from),
+                  target: Locale.Language(identifier: to),
+                  preferredStrategy: engine == .fast ? .lowLatency : .highFidelity)
+          }
+
+          struct OverlayLayout {
+              let frame: CGRect
+              let font: UIFont
+
+              init(line: CGRect, size: CGSize, text: String) {
+                  let original = CGRect(x: line.minX * size.width, y: (1 - line.maxY) * size.height,
+                                        width: line.width * size.width, height: line.height * size.height)
+                  font = .systemFont(ofSize: max(size.width * 0.026, original.height * 0.80), weight: .semibold)
+                  let maxWidth = max(1, size.width - 8)
+                  let width = min(maxWidth, max(original.width + 8, min(size.width * 0.6, (text as NSString).size(withAttributes: [.font: font]).width + 10)))
+                  let measured = (text as NSString).boundingRect(with: CGSize(width: max(1, width - 8), height: .greatestFiniteMagnitude),
+                      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font], context: nil)
+                  let height = min(size.height, max(original.height + 4, min(ceil(measured.height) + 6, ceil(font.lineHeight * 3) + 6)))
+                  frame = CGRect(x: max(0, min(size.width - width, original.midX - width / 2)),
+                                 y: max(0, min(size.height - height, original.midY - height / 2)),
+                                 width: width, height: height)
+              }
+          }
+
+          enum Engine: String, CaseIterable, Codable {
               case fast = "Apple Fast", quality = "Apple Quality", google = "Google Cloud"
               var detail: String {
                   switch self {
@@ -187,6 +242,35 @@ jobs:
               @State private var item: PhotosPickerItem?
               @State private var error = ""
               @State private var help = false
+              @AppStorage("gameMode") private var gameMode = false
+              @AppStorage("screenArea") private var screenArea = ScreenArea.full
+              @AppStorage("languagePresets") private var presetData = Data()
+              @State private var readiness = ""
+              @State private var checkID = UUID()
+              @Environment(\.scenePhase) private var scenePhase
+
+              private var presets: [LanguagePreset] {
+                  (try? JSONDecoder().decode([LanguagePreset].self, from: presetData)) ?? []
+              }
+
+              private func savePresets(_ values: [LanguagePreset]) {
+                  if let data = try? JSONEncoder().encode(values) { presetData = data }
+              }
+
+              private func checkReadiness() async {
+                  if engine == .google {
+                      readiness = "Google uses the in-app screenshot action."
+                  } else if from == "auto" {
+                      readiness = "Select a source language to check its download."
+                  } else if from == to {
+                      readiness = "Choose two different languages."
+                  } else {
+                      readiness = "Checking languages…"
+                      let ready = await installedSession(from: from, to: to, engine: engine).isReady
+                      guard !Task.isCancelled else { return }
+                      readiness = ready ? "Languages ready for Quick Look." : "This pair isn’t ready. Check both downloads in Settings → Apps → Translate → Languages."
+                  }
+              }
               func languages(_ label: String, _ selection: Binding<String>, _ options: [String]) -> some View {
                   Picker(label, selection: selection) {
                       ForEach(options, id: \.self) { Text(name($0)).tag($0) }
@@ -237,6 +321,34 @@ jobs:
                           } header: { Text("Translation engine") } footer: {
                               Text("Available language pairs vary by engine. Apple may request a language download.")
                           }
+                          Section("AssistiveTouch") {
+                              Text(readiness).font(.footnote)
+                              Button("Check languages", systemImage: "arrow.clockwise") { checkID = UUID() }
+                          }
+                          Section("Game mode") {
+                              Toggle("Improve small text recognition", isOn: $gameMode)
+                              if gameMode {
+                                  Picker("Translate area", selection: $screenArea) {
+                                      ForEach(ScreenArea.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                  }
+                              }
+                          }
+                          Section("Language presets") {
+                              ForEach(presets) { preset in
+                                  Button(preset.title) {
+                                      from = preset.from
+                                      to = preset.to
+                                      engine = preset.engine
+                                  }.swipeActions {
+                                      Button("Delete", role: .destructive) {
+                                          savePresets(presets.filter { $0.id != preset.id })
+                                      }
+                                  }
+                              }
+                              Button("Save current preset", systemImage: "bookmark") {
+                                  savePresets(presets + [LanguagePreset(id: UUID(), from: from, to: to, engine: engine)])
+                              }.disabled(presets.contains { $0.from == from && $0.to == to && $0.engine == engine })
+                          }
                           PasteButton(supportedContentTypes: [.image]) { providers in
                               guard let provider = providers.first else { return }
                               _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
@@ -255,6 +367,9 @@ jobs:
                           }
                           if !error.isEmpty { Text(error).foregroundStyle(.red) }
                       }.navigationTitle("Glance").tint(.indigo)
+                      .task(id: [from, to, engine.rawValue, checkID.uuidString, scenePhase == .active ? "active" : "inactive"]) {
+                          if scenePhase == .active { await checkReadiness() }
+                      }
                       .task(id: item) {
                           guard let item else { return }
                           do {
@@ -288,7 +403,10 @@ jobs:
           func scan(_ image: UIImage, source: String) async throws -> [Line] {
               let format = UIGraphicsImageRendererFormat()
               format.scale = 1
-              let ratio = min(max(2, image.scale), 3200 / max(image.size.width, image.size.height))
+              let gameMode = UserDefaults.standard.bool(forKey: "gameMode")
+              let area = ScreenArea.current
+              let maxPixels: CGFloat = gameMode ? 4096 : 3200
+              let ratio = min(max(gameMode ? 3 : 2, image.scale), maxPixels / max(image.size.width, image.size.height))
               let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
               let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
                   image.draw(in: CGRect(origin: .zero, size: size))
@@ -296,6 +414,10 @@ jobs:
               guard let cg = normalized.cgImage else { throw Issue("Unreadable screenshot.") }
               let request = VNRecognizeTextRequest()
               request.recognitionLevel = .accurate
+              if gameMode {
+                  request.minimumTextHeight = 0.003
+                  request.usesLanguageCorrection = false
+              }
               let supported = try request.supportedRecognitionLanguages()
               let defaults = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt"]
               let preferred = source == "auto" ? defaults : [source, "en"]
@@ -309,10 +431,12 @@ jobs:
               request.automaticallyDetectsLanguage = !hasSelectedLanguage
               try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
               let lines = (request.results ?? []).compactMap { item -> Line? in
-                  guard let text = item.topCandidates(1).first?.string else { return nil }
+                  let box = item.boundingBox
+                  guard area.bounds.contains(CGPoint(x: box.midX, y: box.midY)),
+                        let text = item.topCandidates(1).first?.string else { return nil }
                   return Line(text: text, rect: item.boundingBox)
               }
-              if lines.isEmpty { throw Issue("No readable text found. Try a clearer screenshot or select the source language.") }
+              if lines.isEmpty { throw Issue("No readable text found in the selected area. Try Whole screen or select the source language.") }
               return lines
           }
 
@@ -337,6 +461,9 @@ jobs:
               @State private var mode = 0
               @State private var consent = false
               @State private var copied = false
+              @State private var zoom: CGFloat = 1
+              @GestureState private var magnification: CGFloat = 1
+              @State private var selectedLine: Int?
 
               var body: some View {
                   NavigationStack {
@@ -354,24 +481,37 @@ jobs:
                                   }.textSelection(.enabled)
                               }
                           } else {
-                              Image(uiImage: shot.image).resizable().scaledToFit()
-                                  .overlay {
-                                      if mode == 0 {
-                                          GeometryReader { geo in
-                                              ForEach(output.indices, id: \.self) { i in
-                                                  let box = lines[i].rect
-                                                  let w = geo.size.width
-                                                  let h = geo.size.height
-                                                  Text(output[i]).font(.system(size: max(11, box.height * h), weight: .medium))
-                                                      .lineLimit(1).minimumScaleFactor(0.35)
-                                                      .foregroundStyle(.black)
-                                                      .frame(width: box.width * w, height: box.height * h)
-                                                      .padding(2).background(.white, in: RoundedRectangle(cornerRadius: 3))
-                                                      .position(x: box.midX * w, y: (1 - box.midY) * h)
+                              GeometryReader { viewport in
+                                  let fit = min(viewport.size.width / shot.image.size.width,
+                                                viewport.size.height / shot.image.size.height)
+                                  let scale = max(1, min(4, zoom * magnification))
+                                  let size = CGSize(width: shot.image.size.width * fit * scale,
+                                                    height: shot.image.size.height * fit * scale)
+                                  ScrollView([.horizontal, .vertical]) {
+                                      Image(uiImage: shot.image).resizable()
+                                          .frame(width: size.width, height: size.height)
+                                          .overlay {
+                                              if mode == 0 {
+                                                  ForEach(output.indices, id: \.self) { index in
+                                                      let layout = OverlayLayout(line: lines[index].rect, size: size, text: output[index])
+                                                      Button { selectedLine = index } label: {
+                                                          Text(output[index])
+                                                              .font(.system(size: layout.font.pointSize, weight: .semibold))
+                                                              .multilineTextAlignment(.center).lineLimit(3)
+                                                              .foregroundStyle(.white).padding(.horizontal, 4)
+                                                              .frame(width: layout.frame.width, height: layout.frame.height)
+                                                              .background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
+                                                      }.buttonStyle(.plain)
+                                                       .position(x: layout.frame.midX, y: layout.frame.midY)
+                                                  }
                                               }
                                           }
-                                      }
-                                  }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                                          .frame(minWidth: viewport.size.width, minHeight: viewport.size.height)
+                                  }
+                                  .simultaneousGesture(MagnifyGesture()
+                                      .updating($magnification) { value, current, _ in current = value.magnification }
+                                      .onEnded { value in zoom = max(1, min(4, zoom * value.magnification)) })
+                              }
                           }
                           if !problem.isEmpty {
                               Text(problem).font(.callout).foregroundStyle(.red).padding()
@@ -399,7 +539,20 @@ jobs:
                               }.padding()
                           }
                       }.navigationTitle(name(to)).navigationBarTitleDisplayMode(.inline)
-                      .toolbar { Button("Done") { dismiss() } }
+                      .toolbar {
+                          if zoom > 1 { Button("Reset zoom") { zoom = 1 } }
+                          Button("Done") { dismiss() }
+                      }
+                      .alert("Translation", isPresented: Binding(
+                          get: { selectedLine != nil },
+                          set: { if !$0 { selectedLine = nil } }
+                      )) {
+                          Button("Done", role: .cancel) { selectedLine = nil }
+                      } message: {
+                          if let index = selectedLine, output.indices.contains(index) {
+                              Text(lines[index].text + "\n\n" + output[index])
+                          }
+                      }
                       .task {
                           do {
                               if from == to { throw Issue("Choose two different languages.") }

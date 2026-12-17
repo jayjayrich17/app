@@ -344,11 +344,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export DEVELOPER_DIR=/Applications/Xcode_26.4.app/Contents/Developer
+          trap 'echo "::error::Failed at line $LINENO: $BASH_COMMAND"' ERR
+          if [[ -d /Applications/Xcode_26.4.app/Contents/Developer ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.4.app/Contents/Developer
+          fi
+          xcodebuild -version
           xcodebuild -project Glance.xcodeproj -target Glance -configuration Release -sdk iphoneos CONFIGURATION_BUILD_DIR="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           test -x build/Glance.app/Glance
           plutil -lint build/Glance.app/Info.plist
-          lipo -verify_arch arm64 build/Glance.app/Glance
+          xcrun lipo build/Glance.app/Glance -verify_arch arm64
           mkdir Payload
           cp -R build/Glance.app Payload/
           zip -qr Glance-unsigned.ipa Payload

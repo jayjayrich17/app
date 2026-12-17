@@ -29,6 +29,105 @@ jobs:
               let id = UUID()
               let image: UIImage
           }
+          struct FloatingTranslation: AppIntent {
+              static var title: LocalizedStringResource = "Make Translated Screenshot"
+              static var openAppWhenRun: Bool = false
+              @Parameter(title: "Screenshot", supportedContentTypes: [.image]) var screenshot: IntentFile
+
+              @MainActor func perform() async throws -> some IntentResult & ReturnsValue<IntentFile> {
+                  let prefs = UserDefaults.standard
+                  let from = prefs.string(forKey: "from") ?? "auto"
+                  let to = prefs.string(forKey: "to") ?? "en"
+                  let engine = Engine(rawValue: prefs.string(forKey: "provider") ?? "") ?? .fast
+                  guard engine != .google else { throw Issue("Google requires confirmation. Use Translate Screenshot in Glance instead.") }
+                  guard let image = UIImage(data: screenshot.data) else { throw Issue("Select a screenshot.") }
+                  let lines = try await scan(image, source: from)
+                  let detected = NLLanguageRecognizer.dominantLanguage(for: lines.map(\.text).joined(separator: " "))?.rawValue
+                  guard let lang = (from == "auto" ? detected : from), lang != "und", lang != to else {
+                      throw Issue("Set a different source language in Glance.")
+                  }
+                  let session = TranslationSession(installedSource: Locale.Language(identifier: lang),
+                      target: Locale.Language(identifier: to), preferredStrategy: engine == .fast ? .lowLatency : .highFidelity)
+                  let requests = lines.enumerated().map { TranslationSession.Request(sourceText: $0.element.text, clientIdentifier: String($0.offset)) }
+                  let responses = try await session.translations(from: requests)
+                  var translated = [Int:String]()
+                  for response in responses {
+                      if let id = Int(response.clientIdentifier ?? "") { translated[id] = response.targetText }
+                  }
+                  guard translated.count == lines.count else { throw Issue("Incomplete translation. Try again in Glance.") }
+                  let format = UIGraphicsImageRendererFormat()
+                  format.scale = 1
+                  format.opaque = true
+                  let ratio = min(image.scale, 2800 / max(image.size.width, image.size.height))
+                  let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+                  let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+                      image.draw(in: CGRect(origin: .zero, size: size))
+                      for (i,line) in lines.enumerated() {
+                          let r = VNImageRectForNormalizedRect(line.rect, Int(size.width), Int(size.height))
+                          let box = CGRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height)
+                          let pad = min(4, box.height * 0.08)
+                          UIColor.white.setFill()
+                          UIBezierPath(roundedRect: box.insetBy(dx: -pad, dy: -pad), cornerRadius: pad).fill()
+                          let label = UILabel(frame: CGRect(origin: .zero, size: box.size))
+                          label.text = translated[i]
+                          label.font = .systemFont(ofSize: box.height * 0.83, weight: .medium)
+                          label.adjustsFontSizeToFitWidth = true
+                          label.minimumScaleFactor = 0.15
+                          label.textAlignment = .center
+                          label.textColor = .black
+                          context.cgContext.saveGState()
+                          context.cgContext.translateBy(x: box.minX, y: box.minY)
+                          label.drawText(in: label.bounds)
+                          context.cgContext.restoreGState()
+                      }
+                  }
+                  return .result(value: IntentFile(data: png, filename: "Glance.png", type: .png))
+              }
+          }
+
+          struct FloatingCard<Content: View>: View {
+              @Environment(\.dismiss) private var dismiss
+              @State private var expanded = false
+              @State private var saved = CGSize.zero
+              @GestureState private var drag = CGSize.zero
+              @ViewBuilder var content: () -> Content
+              var body: some View {
+                  GeometryReader { geo in
+                      let w = expanded ? geo.size.width : geo.size.width * 0.86
+                      let h = expanded ? geo.size.height : geo.size.height * 0.78
+                      let dx = (geo.size.width - w) / 2
+                      let dy = (geo.size.height - h) / 2
+                      ZStack {
+                          Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { dismiss() }
+                          VStack(spacing: 0) {
+                              HStack {
+                                  Color.clear.frame(width: 44, height: 40)
+                                  Capsule().fill(.secondary).frame(width: 48, height: 5)
+                                      .frame(maxWidth: .infinity, minHeight: 40)
+                                      .contentShape(Rectangle())
+                                      .gesture(DragGesture(coordinateSpace: .global)
+                                          .updating($drag) { value, state, _ in state = value.translation }
+                                          .onEnded { value in
+                                              saved = CGSize(width: min(dx, max(-dx, saved.width + value.translation.width)),
+                                                             height: min(dy, max(-dy, saved.height + value.translation.height)))
+                                          })
+                                  Button { withAnimation(.snappy) { expanded.toggle(); saved = .zero } } label: {
+                                      Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                          .frame(width: 44, height: 40)
+                                  }.accessibilityLabel(expanded ? "Shrink" : "Expand")
+                              }
+                              content()
+                          }.frame(width: w, height: h)
+                              .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26))
+                              .clipShape(RoundedRectangle(cornerRadius: 26))
+                              .shadow(color: .black.opacity(0.24), radius: 16, y: 8)
+                              .offset(x: min(dx, max(-dx, saved.width + drag.width)),
+                                      y: min(dy, max(-dy, saved.height + drag.height)))
+                      }.frame(width: geo.size.width, height: geo.size.height)
+                  }.presentationBackground(.clear)
+              }
+          }
+
           struct TranslateScreen: AppIntent {
               static var title: LocalizedStringResource = "Translate Screenshot in Glance"
               static var openAppWhenRun: Bool = true
@@ -120,6 +219,9 @@ jobs:
                           } header: { Text("Translation engine") } footer: {
                               Text("Available language pairs vary by engine. Apple may request a language download.")
                           }
+                          PasteButton(payloadType: UIImage.self) { images in
+                              if let image = images.first { inbox.shot = Shot(image: image) }
+                          }
                           PhotosPicker(selection: $item, matching: .images) {
                               Label("Translate a saved screenshot", systemImage: "photo.on.rectangle")
                           }
@@ -138,14 +240,14 @@ jobs:
                           NavigationStack {
                               List {
                                   Text("1. In Shortcuts, create a shortcut called Glance. Add Take Screenshot first.")
-                                  Text("2. Add Translate Screenshot in Glance. Tap its input and select the Screenshot output from step 1.")
+                                  Text("2. For Apple engines, translate a photo in Glance first to install the languages. Add Make Translated Screenshot, then Quick Look. Pass each output to the next action.")
                                   Text("3. In Settings → Accessibility → Touch → AssistiveTouch, turn it on. Under Custom Actions, select Double-Tap and choose Glance under Shortcuts.")
-                                  Text("4. Open the screen you want to read and double-tap the floating button. Glance opens with a translated snapshot. Swipe back to the previous app when finished.")
+                                  Text("4. Open the screen you want to read and double-tap the floating button. Dismiss Quick Look to return. For Google, replace steps after capture with Translate Screenshot in Glance. If actions are missing, copy the screenshot and tap Paste inside Glance.")
                               }.navigationTitle("Quick setup").toolbar { Button("Done") { help = false } }
                           }
                       }
                       .fullScreenCover(item: $inbox.shot) { shot in
-                          Reader(shot: shot, from: from, to: to, engine: engine, key: key).id(shot.id)
+                          FloatingCard { Reader(shot: shot, from: from, to: to, engine: engine, key: key) }.id(shot.id)
                       }
                   }
               }

@@ -219,8 +219,18 @@ jobs:
                           } header: { Text("Translation engine") } footer: {
                               Text("Available language pairs vary by engine. Apple may request a language download.")
                           }
-                          PasteButton(payloadType: UIImage.self) { images in
-                              if let image = images.first { inbox.shot = Shot(image: image) }
+                          PasteButton(supportedContentTypes: [.image]) { providers in
+                              guard let provider = providers.first else { return }
+                              _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                                  DispatchQueue.main.async {
+                                      if let data, let image = UIImage(data: data) {
+                                          error = ""
+                                          inbox.shot = Shot(image: image)
+                                      } else {
+                                          error = "Couldn’t read the copied image."
+                                      }
+                                  }
+                              }
                           }
                           PhotosPicker(selection: $item, matching: .images) {
                               Label("Translate a saved screenshot", systemImage: "photo.on.rectangle")

@@ -42,14 +42,19 @@ jobs:
                   guard engine != .google else { throw Issue("Google requires confirmation. Use Translate Screenshot in Glance instead.") }
                   guard let image = UIImage(data: screenshot.data) else { throw Issue("Select a screenshot.") }
                   let lines = try await scan(image, source: from)
-                  let detected = NLLanguageRecognizer.dominantLanguage(for: lines.map(\.text).joined(separator: " "))?.rawValue
+                  let detected = detectedLanguage(in: lines)
                   guard let lang = (from == "auto" ? detected : from), lang != "und", lang != to else {
                       throw Issue("Set a different source language in Glance.")
                   }
                   let session = TranslationSession(installedSource: Locale.Language(identifier: lang),
                       target: Locale.Language(identifier: to), preferredStrategy: engine == .fast ? .lowLatency : .highFidelity)
                   let requests = lines.enumerated().map { TranslationSession.Request(sourceText: $0.element.text, clientIdentifier: String($0.offset)) }
-                  let responses = try await session.translations(from: requests)
+                  let responses: [TranslationSession.Response]
+                  do {
+                      responses = try await session.translations(from: requests)
+                  } catch {
+                      throw Issue("Apple translation failed (\(name(lang)) → \(name(to))). Translate a saved screenshot in Glance first to download the languages. \(error.localizedDescription)")
+                  }
                   var translated = [Int:String]()
                   for response in responses {
                       if let id = Int(response.clientIdentifier ?? "") { translated[id] = response.targetText }
@@ -270,7 +275,7 @@ jobs:
           func scan(_ image: UIImage, source: String) async throws -> [Line] {
               let format = UIGraphicsImageRendererFormat()
               format.scale = 1
-              let ratio = min(1, 3200 / max(image.size.width, image.size.height))
+              let ratio = min(max(2, image.scale), 3200 / max(image.size.width, image.size.height))
               let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
               let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
                   image.draw(in: CGRect(origin: .zero, size: size))
@@ -278,10 +283,17 @@ jobs:
               guard let cg = normalized.cgImage else { throw Issue("Unreadable screenshot.") }
               let request = VNRecognizeTextRequest()
               request.recognitionLevel = .accurate
-              request.automaticallyDetectsLanguage = true
-              if source != "auto", let match = try request.supportedRecognitionLanguages().first(where: { $0.hasPrefix(source) }) {
-                  request.recognitionLanguages = [match]
+              let supported = try request.supportedRecognitionLanguages()
+              let defaults = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt"]
+              let preferred = source == "auto" ? defaults : [source, "en"]
+              let recognitionLanguages = preferred.compactMap { language in
+                  supported.first { $0 == language || $0.hasPrefix(language + "-") }
               }
+              if !recognitionLanguages.isEmpty {
+                  request.recognitionLanguages = recognitionLanguages
+              }
+              let hasSelectedLanguage = supported.contains { $0 == source || $0.hasPrefix(source + "-") }
+              request.automaticallyDetectsLanguage = !hasSelectedLanguage
               try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
               let lines = (request.results ?? []).compactMap { item -> Line? in
                   guard let text = item.topCandidates(1).first?.string else { return nil }
@@ -289,6 +301,13 @@ jobs:
               }
               if lines.isEmpty { throw Issue("No readable text found. Try a clearer screenshot or select the source language.") }
               return lines
+          }
+
+          func detectedLanguage(in lines: [Line]) -> String? {
+              let letters = lines.map { line in
+                  String(line.text.filter { $0.isLetter || $0.isWhitespace })
+              }.joined(separator: " ")
+              return NLLanguageRecognizer.dominantLanguage(for: letters)?.rawValue
           }
 
           struct Reader: View {
@@ -376,7 +395,7 @@ jobs:
                                   guard !key.isEmpty else { throw Issue("Enter your Google Cloud key in Glance first.") }
                                   consent = true
                               } else {
-                                  let detected = NLLanguageRecognizer.dominantLanguage(for: lines.map(\.text).joined(separator: " "))?.rawValue
+                                  let detected = detectedLanguage(in: lines)
                                   guard let lang = from == "auto" ? detected : from, lang != "und" else { throw Issue("Select the source language manually.") }
                                   guard lang != to else { throw Issue("Detected the target language. Select the source manually.") }
                                   source = lang

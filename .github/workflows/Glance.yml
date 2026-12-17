@@ -48,18 +48,30 @@ jobs:
                   }
                   let session = TranslationSession(installedSource: Locale.Language(identifier: lang),
                       target: Locale.Language(identifier: to), preferredStrategy: engine == .fast ? .lowLatency : .highFidelity)
-                  let requests = lines.enumerated().map { TranslationSession.Request(sourceText: $0.element.text, clientIdentifier: String($0.offset)) }
-                  let responses: [TranslationSession.Response]
-                  do {
-                      responses = try await session.translations(from: requests)
-                  } catch {
-                      throw Issue("Apple translation failed (\(name(lang)) → \(name(to))). Translate a saved screenshot in Glance first to download the languages. \(error.localizedDescription)")
+                  let pair = "\(name(lang)) → \(name(to))"
+                  guard await session.isReady else {
+                      throw Issue("Apple’s background session is unavailable for \(pair). In Glance, select the same engine and language pair and try a saved screenshot. If that works, use Translate Screenshot in Glance as the shortcut action.")
                   }
                   var translated = [Int:String]()
-                  for response in responses {
-                      if let id = Int(response.clientIdentifier ?? "") { translated[id] = response.targetText }
+                  var lastError: NSError?
+                  for (index, line) in lines.enumerated() where line.text.contains(where: { $0.isLetter }) {
+                      try Task.checkCancellation()
+                      do {
+                          let response = try await session.translate(line.text)
+                          if !response.targetText.isEmpty {
+                              translated[index] = response.targetText
+                          }
+                      } catch {
+                          try Task.checkCancellation()
+                          lastError = error as NSError
+                      }
                   }
-                  guard translated.count == lines.count else { throw Issue("Incomplete translation. Try again in Glance.") }
+                  guard !translated.isEmpty else {
+                      if let lastError {
+                          throw Issue("Apple’s background translation failed for \(pair) (\(lastError.domain) \(lastError.code)). Use Translate Screenshot in Glance to translate in the app.")
+                      }
+                      throw Issue("No translatable text found.")
+                  }
                   let format = UIGraphicsImageRendererFormat()
                   format.scale = 1
                   format.opaque = true
@@ -68,13 +80,14 @@ jobs:
                   let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
                       image.draw(in: CGRect(origin: .zero, size: size))
                       for (i,line) in lines.enumerated() {
+                          guard let translation = translated[i] else { continue }
                           let r = VNImageRectForNormalizedRect(line.rect, Int(size.width), Int(size.height))
                           let box = CGRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height)
                           let pad = min(4, box.height * 0.08)
                           UIColor.white.setFill()
                           UIBezierPath(roundedRect: box.insetBy(dx: -pad, dy: -pad), cornerRadius: pad).fill()
                           let label = UILabel(frame: CGRect(origin: .zero, size: box.size))
-                          label.text = translated[i]
+                          label.text = translation
                           label.font = .systemFont(ofSize: box.height * 0.83, weight: .medium)
                           label.adjustsFontSizeToFitWidth = true
                           label.minimumScaleFactor = 0.15

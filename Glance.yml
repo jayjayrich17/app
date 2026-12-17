@@ -1,0 +1,361 @@
+name: Build Glance IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Prepare Glance project
+        shell: bash
+        run: |
+          mkdir -p Glance.xcodeproj
+          cat > Glance.swift <<'END_GLANCE'
+          import UniformTypeIdentifiers
+          import SwiftUI
+          import PhotosUI
+          import AppIntents
+          import Vision
+          import Translation
+          import NaturalLanguage
+
+          @MainActor final class Inbox: ObservableObject {
+              static let shared = Inbox()
+              @Published var shot: Shot?
+          }
+          struct Shot: Identifiable {
+              let id = UUID()
+              let image: UIImage
+          }
+          struct TranslateScreen: AppIntent {
+              static var title: LocalizedStringResource = "Translate Screenshot in Glance"
+              static var openAppWhenRun: Bool = true
+              @Parameter(title: "Screenshot", supportedContentTypes: [.image]) var screenshot: IntentFile
+              @MainActor func perform() async throws -> some IntentResult {
+                  guard let image = UIImage(data: screenshot.data) else { throw Issue("Choose a screenshot.") }
+                  Inbox.shared.shot = Shot(image: image)
+                  return .result()
+              }
+          }
+          struct Issue: LocalizedError {
+              let message: String
+              init(_ value: String) { message = value }
+              var errorDescription: String? { message }
+          }
+          enum Engine: String, CaseIterable {
+              case fast = "Apple Fast", quality = "Apple Quality", google = "Google Cloud"
+              var detail: String {
+                  switch self {
+                  case .fast: return "On device • prioritizes speed"
+                  case .quality: return "On device • uses Apple Intelligence when available"
+                  case .google: return "Online • sends recognized text to Google. Charges may apply."
+                  }
+              }
+          }
+          let codes = "en es fr de it pt ja ko zh-Hans zh-Hant ar hi nl pl ru tr uk vi th id".components(separatedBy: " ")
+          func name(_ code: String) -> String {
+              code == "auto" ? "Detect language" : Locale.current.localizedString(forIdentifier: code) ?? code
+          }
+          @main struct GlanceApp: App {
+              var body: some Scene { WindowGroup { Home() } }
+          }
+          struct Home: View {
+              @ObservedObject var inbox = Inbox.shared
+              @AppStorage("from") var from = "auto"
+              @AppStorage("to") var to = "en"
+              @AppStorage("provider") var engine = Engine.fast
+              @State private var key = ""
+              @State private var item: PhotosPickerItem?
+              @State private var error = ""
+              @State private var help = false
+              func languages(_ label: String, _ selection: Binding<String>, _ options: [String]) -> some View {
+                  Picker(label, selection: selection) {
+                      ForEach(options, id: \.self) { Text(name($0)).tag($0) }
+                  }
+              }
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section {
+                              Button { help = true } label: {
+                                  HStack(spacing: 16) {
+                                      Image(systemName: "hand.tap.fill").font(.largeTitle)
+                                      VStack(alignment: .leading) {
+                                          Text("Double-tap to translate").font(.headline)
+                                          Text("Set up AssistiveTouch").font(.subheadline)
+                                      }
+                                      Spacer()
+                                      Image(systemName: "chevron.right")
+                                  }.foregroundStyle(.white).padding(.vertical, 18)
+                              }.listRowBackground(LinearGradient(colors: [.indigo, .blue], startPoint: .leading, endPoint: .bottomTrailing))
+                          }
+                          Section("Languages") {
+                              languages("From", $from, ["auto"] + codes)
+                              languages("To", $to, codes)
+                              Button("Swap languages", systemImage: "arrow.up.arrow.down") {
+                                  let old = from
+                                  from = to
+                                  to = old
+                              }.disabled(from == "auto")
+                          }
+                          Section {
+                              ForEach(Engine.allCases, id: \.self) { option in
+                                  Button { engine = option } label: {
+                                      HStack {
+                                          VStack(alignment: .leading, spacing: 4) {
+                                              Text(option.rawValue).foregroundStyle(.primary).bold()
+                                              Text(option.detail).font(.footnote).foregroundStyle(.secondary)
+                                          }
+                                          Spacer()
+                                          if engine == option { Image(systemName: "checkmark.circle.fill").foregroundStyle(.indigo) }
+                                      }.padding(.vertical, 4)
+                                  }.buttonStyle(.plain).accessibilityAddTraits(engine == option ? .isSelected : [])
+                              }
+                              if engine == .google {
+                                  SecureField("Cloud Translation API key", text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                  Text("Personal testing only. Key stays in memory until the app quits.").font(.caption)
+                              }
+                          } header: { Text("Translation engine") } footer: {
+                              Text("Available language pairs vary by engine. Apple may request a language download.")
+                          }
+                          PhotosPicker(selection: $item, matching: .images) {
+                              Label("Translate a saved screenshot", systemImage: "photo.on.rectangle")
+                          }
+                          if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                      }.navigationTitle("Glance").tint(.indigo)
+                      .task(id: item) {
+                          guard let item else { return }
+                          do {
+                              guard let data = try await item.loadTransferable(type: Data.self), let image = UIImage(data: data) else { throw Issue("Couldn’t read image.") }
+                              error = ""
+                              inbox.shot = Shot(image: image)
+                          } catch { self.error = error.localizedDescription }
+                          self.item = nil
+                      }
+                      .sheet(isPresented: $help) {
+                          NavigationStack {
+                              List {
+                                  Text("1. In Shortcuts, create a shortcut called Glance. Add Take Screenshot first.")
+                                  Text("2. Add Translate Screenshot in Glance. Tap its input and select the Screenshot output from step 1.")
+                                  Text("3. In Settings → Accessibility → Touch → AssistiveTouch, turn it on. Under Custom Actions, select Double-Tap and choose Glance under Shortcuts.")
+                                  Text("4. Open the screen you want to read and double-tap the floating button. Glance opens with a translated snapshot. Swipe back to the previous app when finished.")
+                              }.navigationTitle("Quick setup").toolbar { Button("Done") { help = false } }
+                          }
+                      }
+                      .fullScreenCover(item: $inbox.shot) { shot in
+                          Reader(shot: shot, from: from, to: to, engine: engine, key: key).id(shot.id)
+                      }
+                  }
+              }
+          }
+
+          struct Line {
+              let text: String
+              let rect: CGRect
+          }
+          func scan(_ image: UIImage, source: String) async throws -> [Line] {
+              let format = UIGraphicsImageRendererFormat()
+              format.scale = 1
+              let ratio = min(1, 3200 / max(image.size.width, image.size.height))
+              let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+              let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                  image.draw(in: CGRect(origin: .zero, size: size))
+              }
+              guard let cg = normalized.cgImage else { throw Issue("Unreadable screenshot.") }
+              let request = VNRecognizeTextRequest()
+              request.recognitionLevel = .accurate
+              request.automaticallyDetectsLanguage = true
+              if source != "auto", let match = try request.supportedRecognitionLanguages().first(where: { $0.hasPrefix(source) }) {
+                  request.recognitionLanguages = [match]
+              }
+              try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
+              let lines = (request.results ?? []).compactMap { item -> Line? in
+                  guard let text = item.topCandidates(1).first?.string else { return nil }
+                  return Line(text: text, rect: item.boundingBox)
+              }
+              if lines.isEmpty { throw Issue("No readable text found. Try a clearer screenshot or select the source language.") }
+              return lines
+          }
+
+          struct Reader: View {
+              let shot: Shot
+              let from: String
+              let to: String
+              let engine: Engine
+              let key: String
+              @Environment(\.dismiss) var dismiss
+              @State private var lines: [Line] = []
+              @State private var output: [String] = []
+              @State private var source = ""
+              @State private var problem = ""
+              @State private var mode = 0
+              @State private var consent = false
+              @State private var copied = false
+
+              var body: some View {
+                  NavigationStack {
+                      VStack {
+                          Picker("Display", selection: $mode) {
+                              Text("Overlay").tag(0)
+                              Text("Original").tag(1)
+                              Text("Text").tag(2)
+                          }.pickerStyle(.segmented).padding(.horizontal)
+                          if mode == 2 {
+                              List(lines.indices, id: \.self) { i in
+                                  VStack(alignment: .leading, spacing: 5) {
+                                      Text(lines[i].text).foregroundStyle(.secondary).font(.subheadline)
+                                      if output.indices.contains(i) { Text(output[i]).font(.headline) }
+                                  }.textSelection(.enabled)
+                              }
+                          } else {
+                              Image(uiImage: shot.image).resizable().scaledToFit()
+                                  .overlay {
+                                      if mode == 0 {
+                                          GeometryReader { geo in
+                                              ForEach(output.indices, id: \.self) { i in
+                                                  let box = lines[i].rect
+                                                  let w = geo.size.width
+                                                  let h = geo.size.height
+                                                  Text(output[i]).font(.system(size: max(11, box.height * h), weight: .medium))
+                                                      .lineLimit(1).minimumScaleFactor(0.35)
+                                                      .foregroundStyle(.black)
+                                                      .frame(width: box.width * w, height: box.height * h)
+                                                      .padding(2).background(.white, in: RoundedRectangle(cornerRadius: 3))
+                                                      .position(x: box.midX * w, y: (1 - box.midY) * h)
+                                              }
+                                          }
+                                      }
+                                  }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                          }
+                          if !problem.isEmpty {
+                              Text(problem).font(.callout).foregroundStyle(.red).padding()
+                          } else if output.isEmpty {
+                              ProgressView(lines.isEmpty ? "Reading screen…" : "Translating…").padding()
+                                  .overlay {
+                                      if engine != .google && !source.isEmpty {
+                                          Color.clear.translationTask(source: Locale.Language(identifier: source), target: Locale.Language(identifier: to), preferredStrategy: engine == .fast ? .lowLatency : .highFidelity) { session in
+                                              do {
+                                                  var result = [String]()
+                                                  for line in lines {
+                                                      try Task.checkCancellation()
+                                                      let response = try await session.translate(line.text)
+                                                      result.append(response.targetText)
+                                                  }
+                                                  output = result
+                                              } catch { problem = error.localizedDescription + " Check language support and downloads." }
+                                          }
+                                      }
+                                  }
+                          } else {
+                              Button(copied ? "Copied" : "Copy translation", systemImage: "doc.on.doc") {
+                                  UIPasteboard.general.string = output.joined(separator: "\n")
+                                  copied = true
+                              }.padding()
+                          }
+                      }.navigationTitle(name(to)).navigationBarTitleDisplayMode(.inline)
+                      .toolbar { Button("Done") { dismiss() } }
+                      .task {
+                          do {
+                              if from == to { throw Issue("Choose two different languages.") }
+                              lines = try await scan(shot.image, source: from)
+                              if engine == .google {
+                                  guard !key.isEmpty else { throw Issue("Enter your Google Cloud key in Glance first.") }
+                                  consent = true
+                              } else {
+                                  let detected = NLLanguageRecognizer.dominantLanguage(for: lines.map(\.text).joined(separator: " "))?.rawValue
+                                  guard let lang = from == "auto" ? detected : from, lang != "und" else { throw Issue("Select the source language manually.") }
+                                  guard lang != to else { throw Issue("Detected the target language. Select the source manually.") }
+                                  source = lang
+                              }
+                          } catch { problem = error.localizedDescription }
+                      }
+                      .alert("Send recognized text to Google?", isPresented: $consent) {
+                          Button("Cancel", role: .cancel) { dismiss() }
+                          Button("Translate") {
+                              Task {
+                                  do { output = try await cloud(lines.map(\.text), from, to, key) }
+                                  catch { problem = error.localizedDescription }
+                              }
+                          }
+                      } message: { Text("All recognized text, including private messages or codes, will be sent. The image stays on your device. API fees may apply.") }
+                  }
+              }
+          }
+
+          func cloud(_ strings: [String], _ from: String, _ to: String, _ key: String) async throws -> [String] {
+              struct Reply: Decodable {
+                  struct Payload: Decodable {
+                      struct Entry: Decodable { let translatedText: String }
+                      let translations: [Entry]
+                  }
+                  let data: Payload
+              }
+              func code(_ value: String) -> String {
+                  ["zh-Hans":"zh-CN", "zh-Hant":"zh-TW"][value] ?? value
+              }
+              var result = [String]()
+              for index in stride(from: 0, to: strings.count, by: 64) {
+                  let batch = Array(strings[index..<min(index + 64, strings.count)])
+                  var request = URLRequest(url: URL(string: "https://translation.googleapis.com/language/translate/v2")!)
+                  request.httpMethod = "POST"
+                  request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                  request.setValue(key, forHTTPHeaderField: "X-Goog-Api-Key")
+                  var body: [String:Any] = ["q":batch, "target":code(to), "format":"text"]
+                  if from != "auto" { body["source"] = code(from) }
+                  request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                  let (data, response) = try await URLSession.shared.data(for: request)
+                  let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                  guard status == 200 else { throw Issue("Google Cloud error (\(status)). Check your key, API access, billing and languages.") }
+                  let reply = try JSONDecoder().decode(Reply.self, from: data)
+                  guard reply.data.translations.count == batch.count else { throw Issue("Incomplete Google response.") }
+                  result += reply.data.translations.map(\.translatedText)
+              }
+              return result
+          }
+          END_GLANCE
+          cat > Glance.xcodeproj/project.pbxproj <<'END_GLANCE'
+          // !$*UTF8*$!
+          {
+           archiveVersion = 1;
+           classes = {};
+           objectVersion = 56;
+           objects = {
+           AAAAAAAAAAAAAAAAAAAAAA01 = {isa = PBXProject; buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA02; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = AAAAAAAAAAAAAAAAAAAAAA03; productRefGroup = AAAAAAAAAAAAAAAAAAAAAA04; targets = (AAAAAAAAAAAAAAAAAAAAAA05,); };
+           AAAAAAAAAAAAAAAAAAAAAA02 = {isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA06,AAAAAAAAAAAAAAAAAAAAAA07,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+           AAAAAAAAAAAAAAAAAAAAAA03 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA08,AAAAAAAAAAAAAAAAAAAAAA04,); sourceTree = "<group>"; };
+           AAAAAAAAAAAAAAAAAAAAAA04 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA09,); name = Products; sourceTree = "<group>"; };
+           AAAAAAAAAAAAAAAAAAAAAA05 = {isa = PBXNativeTarget; buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAA10; buildPhases = (AAAAAAAAAAAAAAAAAAAAAA11,AAAAAAAAAAAAAAAAAAAAAA12,AAAAAAAAAAAAAAAAAAAAAA13,); buildRules = (); dependencies = (); name = Glance; productName = Glance; productReference = AAAAAAAAAAAAAAAAAAAAAA09; productType = "com.apple.product-type.application"; };
+           AAAAAAAAAAAAAAAAAAAAAA06 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 26.4; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; CLANG_ENABLE_MODULES = YES; }; };
+           AAAAAAAAAAAAAAAAAAAAAA07 = {isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 26.4; CLANG_ENABLE_MODULES = YES; }; };
+           AAAAAAAAAAAAAAAAAAAAAA08 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glance.swift; sourceTree = "<group>"; };
+           AAAAAAAAAAAAAAAAAAAAAA09 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Glance.app; sourceTree = BUILT_PRODUCTS_DIR; };
+           AAAAAAAAAAAAAAAAAAAAAA10 = {isa = XCConfigurationList; buildConfigurations = (AAAAAAAAAAAAAAAAAAAAAA14,AAAAAAAAAAAAAAAAAAAAAA15,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+           AAAAAAAAAAAAAAAAAAAAAA11 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AAAAAAAAAAAAAAAAAAAAAA16,); runOnlyForDeploymentPostprocessing = 0; };
+           AAAAAAAAAAAAAAAAAAAAAA12 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+           AAAAAAAAAAAAAAAAAAAAAA13 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+           AAAAAAAAAAAAAAAAAAAAAA16 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA08; };
+           AAAAAAAAAAAAAAAAAAAAAA14 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; MARKETING_VERSION = 1.0; PRODUCT_BUNDLE_IDENTIFIER = com.example.GlanceReader; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1; }; };
+           AAAAAAAAAAAAAAAAAAAAAA15 = {isa = XCBuildConfiguration; name = Release; buildSettings = { CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; MARKETING_VERSION = 1.0; PRODUCT_BUNDLE_IDENTIFIER = com.example.GlanceReader; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1; }; };
+           }; rootObject = AAAAAAAAAAAAAAAAAAAAAA01; }
+          END_GLANCE
+      - name: Compile and package for iPhone
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.4.app/Contents/Developer
+          xcodebuild -project Glance.xcodeproj -target Glance -configuration Release -sdk iphoneos CONFIGURATION_BUILD_DIR="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          test -x build/Glance.app/Glance
+          plutil -lint build/Glance.app/Info.plist
+          lipo -verify_arch arm64 build/Glance.app/Glance
+          mkdir Payload
+          cp -R build/Glance.app Payload/
+          zip -qr Glance-unsigned.ipa Payload
+          unzip -t Glance-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glance-unsigned
+          path: Glance-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

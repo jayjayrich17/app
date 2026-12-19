@@ -46,37 +46,45 @@ jobs:
                   guard let lang = (from == "auto" ? detected : from), lang != "und", lang != to else {
                       throw Issue("Set a different source language in Glance.")
                   }
-                  let session = installedSession(from: lang, to: to, engine: engine)
+                  let candidates = lines.enumerated().filter { $0.element.text.contains(where: { $0.isLetter }) }
+                  guard !candidates.isEmpty else { throw Issue("No translatable text found.") }
                   let pair = "\(name(lang)) → \(name(to))"
-                  guard await session.isReady else {
-                      throw Issue("Apple’s background session is unavailable for \(pair). Download both languages in Settings → Apps → Translate → Languages, or use Translate Screenshot in Glance.")
-                  }
                   var translated = [Int:String]()
                   var lastError: NSError?
-                  for (index, line) in lines.enumerated() where line.text.contains(where: { $0.isLetter }) {
+                  var hadReadySession = false
+                  for attempt in 0..<2 {
+                      if attempt > 0 { try await Task.sleep(for: .milliseconds(600)) }
                       try Task.checkCancellation()
-                      do {
-                          let response = try await session.translate(line.text)
-                          if !response.targetText.isEmpty {
-                              translated[index] = response.targetText
-                          }
-                      } catch {
+                      let session = installedSession(from: lang, to: to, engine: engine)
+                      guard await session.isReady else { continue }
+                      hadReadySession = true
+                      for (index, line) in candidates {
                           try Task.checkCancellation()
-                          lastError = error as NSError
+                          do {
+                              let response = try await session.translate(line.text)
+                              if !response.targetText.isEmpty {
+                                  translated[index] = response.targetText
+                              }
+                          } catch {
+                              try Task.checkCancellation()
+                              lastError = error as NSError
+                          }
                       }
+                      if !translated.isEmpty { break }
                   }
+                  try Task.checkCancellation()
                   guard !translated.isEmpty else {
-                      if let lastError {
-                          throw Issue("Apple’s background translation failed for \(pair) (\(lastError.domain) \(lastError.code)). Use Translate Screenshot in Glance to translate in the app.")
+                      if !hadReadySession {
+                          throw Issue("Apple’s background session is unavailable for \(pair). Check both language downloads in Settings → Apps → Translate → Languages.")
                       }
-                      throw Issue("No translatable text found.")
+                      let details = lastError.map { " (\($0.domain) \($0.code))" } ?? ""
+                      throw Issue("Apple’s background translation failed for \(pair) after retrying\(details). Use Translate Screenshot in Glance to translate in the app.")
                   }
                   let format = UIGraphicsImageRendererFormat()
                   format.scale = 1
                   format.opaque = true
                   let ratio = min(image.scale, 2800 / max(image.size.width, image.size.height))
                   let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
-                  let attempted = lines.filter { $0.text.contains(where: { $0.isLetter }) }.count
                   let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
                       image.draw(in: CGRect(origin: .zero, size: size))
                       for (i,line) in lines.enumerated() {
@@ -98,7 +106,7 @@ jobs:
                           context.cgContext.restoreGState()
                       }
                   }
-                  let filename = translated.count < attempted ? "Glance - Partial Translation.png" : "Glance.png"
+                  let filename = translated.count < candidates.count ? "Glance - Partial Translation.png" : "Glance.png"
                   return .result(value: IntentFile(data: png, filename: filename, type: .png))
               }
           }
